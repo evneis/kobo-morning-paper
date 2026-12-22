@@ -1,5 +1,6 @@
 """Smoke test: build an EPUB from two fixture articles. No network, no Calibre."""
 import importlib.util
+import re
 import shutil
 import subprocess
 import sys
@@ -24,8 +25,12 @@ def test_dry_build_makes_epub(tmp_path):
         assert "mimetype" in names
         assert "EPUB/art_0.xhtml" in names and "EPUB/art_1.xhtml" in names
         assert "EPUB/frontpage.xhtml" in names
+        front = z.read("EPUB/frontpage.xhtml").decode()
+        assert '<a href="art_0.xhtml"><img' in re.sub(r">\s+<", "><", front)
         body = z.read("EPUB/art_0.xhtml").decode()
     assert "Example Article" in body
+    # Kobo profile keeps its Kobo Sync delivery steps; no static OPDS catalog.
+    assert not (tmp_path / "opds.xml").exists()
 
 
 def test_queue_extracts_kobo_lines():

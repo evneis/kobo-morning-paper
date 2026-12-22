@@ -19,6 +19,11 @@ DEFAULTS = {
     "paper_tagline": "All the Reads Worth Your Time",
     "book_title": "Read Later",          # the single Calibre book that is refreshed daily
     "book_author": "Articles",
+    # Target reader:
+    #   "kobo"              Kobo (Kobo Sync via Calibre-Web): image front page + KEPUB
+    #   "xteink_x4_classic" Xteink X4 Classic running CrossPoint: 480x800 cover, text-link
+    #                       front page, OPDS delivery (no KEPUB, no Kobo Sync shelf)
+    "reader_profile": "kobo",
     "max_age_days": 7,                    # drop articles older than this (pinned.txt bypasses)
     # Fonts for the generated cover and front page (TTF files). See README, "Fonts".
     "fonts_dir": "fonts",                 # relative to data_dir unless absolute

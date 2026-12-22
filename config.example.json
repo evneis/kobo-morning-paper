@@ -3,6 +3,7 @@
   "data_dir": "~/kobo-articles",
   "paper_title": "The Morning Paper",
   "paper_tagline": "All the Reads Worth Your Time",
+  "reader_profile": "kobo",
   "max_age_days": 7,
 
   "calibre_enabled": true,

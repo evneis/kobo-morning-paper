@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Build one daily EPUB "newspaper" from queued article URLs and refresh it in Calibre.
 
-Designed so the paper syncs to a Kobo through Calibre-Web's Kobo Sync: ONE Calibre book
-that is refreshed every day, not a new file per batch.
+Designed for ONE Calibre book that is refreshed every day, not a new file per batch.
+What happens to the built EPUB after that depends on config.json's "reader_profile":
+
+  - "kobo" (default): refresh the KEPUB, put the book on the Calibre-Web kobo_sync shelf,
+    and restart Calibre-Web so Kobo Sync offers it to a Kobo.
+  - "xteink_x4_classic": size the cover for the Xteink X4 Classic's 480x800 screen, build
+    a text-link front page for CrossPoint (button-only readers select links from the
+    reader menu), skip the Kobo-only KEPUB/shelf/restart steps, and write a static OPDS
+    catalog (opds.xml) next to the EPUB. Calibre-Web's own /opds catalog also works.
 
   1. For each URL in queue.txt not already stored: fetch + extract clean article text
      with trafilatura and save one JSON per article under articles/. Failures are logged
      and dropped from the queue (not retried forever).
   2. Rebuild ONE EPUB (read-later.epub) from ALL stored articles with ebooklib, newest
-     first, one chapter each, with a generated cover and a tappable front page.
-  3. Update the single Calibre book in place with calibredb (add_format), refresh its
-     KEPUB, put it on the Calibre-Web kobo_sync shelf, and restart Calibre-Web so Kobo
-     Sync offers the refreshed book.
+     first, one chapter each, with a generated cover and a navigable front page.
+  3. Update the single Calibre book in place with calibredb (add_format), then run the
+     reader_profile-specific delivery steps described above.
 
 URLs reach queue.txt from the curation step (see README) or from scripts/kobo-queue.py.
 
@@ -42,8 +48,21 @@ BASE = DATA_DIR
 QUEUE = BASE / "queue.txt"
 ARTICLES = BASE / "articles"
 EPUB_OUT = BASE / "read-later.epub"
+OPDS_OUT = BASE / "opds.xml"
 BOOK_ID_FILE = BASE / "book_id.txt"
 LOG = BASE / "build.log"
+
+
+def _resolve_reader_profile(value) -> str:
+    """Normalize config "reader_profile" to "kobo" or "xteink_x4_classic"."""
+    p = str(value or "kobo").strip().lower().replace("-", "_")
+    if p in ("xteink", "xteink_x4_classic", "x4_classic", "x4c", "crosspoint"):
+        return "xteink_x4_classic"
+    return "kobo"
+
+
+READER_PROFILE = _resolve_reader_profile(CFG.get("reader_profile"))
+IS_XTEINK = READER_PROFILE == "xteink_x4_classic"
 
 CALIBRE_LIB_HOST = CFG["calibre_library"]   # bind-mounted into the calibredb container
 BOOK_TITLE = CFG["book_title"]
@@ -406,9 +425,9 @@ def _pick_lead_image(candidates: list[dict]) -> "dict | None":
     return best or (candidates[0] if candidates else None)
 
 
-def generate_cover(articles: list[dict]) -> "Path | None":
+def _generate_cover_kobo(articles: list[dict]) -> "Path | None":
     """Render a daily NYT-style front page ('the paper') as the EPUB
-    cover: blackletter masthead, tagline, dateline with today's date, a real
+    cover for a Kobo: blackletter masthead, tagline, dateline with today's date, a real
     image from the edition, and headline blocks. Regenerated every build."""
     from PIL import Image, ImageDraw, ImageFont, ImageOps
     try:
@@ -480,6 +499,159 @@ def generate_cover(articles: list[dict]) -> "Path | None":
         return COVER_OUT
     except Exception as e:
         log(f"cover generation failed: {type(e).__name__}: {str(e)[:80]}")
+        return None
+
+
+def _select_lead_article(articles: list[dict]) -> "tuple[dict | None, bool]":
+    """Pick the front-page lead and whether its photo may be shown.
+
+    Prefer the most recent article whose image looks photographic, skipping photos with
+    a prominent face when the face filter is on. Falls back to the first article.
+    """
+    facefree = [a for a in articles if a.get("image")
+                and not _has_prominent_face(a.get("image"))]
+    lead = (next((a for a in facefree if _photo_score(a.get("image")) > 30), None)
+            or (facefree[0] if facefree else None)
+            or (articles[0] if articles else None))
+    photo_ok = bool(lead) and any(a is lead for a in facefree)
+    return lead, photo_ok
+
+
+def _generate_cover_xteink(articles: list[dict]) -> "Path | None":
+    """Render the daily paper cover at the Xteink X4 Classic's 480x800 screen size.
+
+    Text is smaller than the Kobo cover because the panel is 480 px wide at ~219 PPI;
+    headlines stay legible in the library/sleep thumbnail.
+    """
+    from PIL import Image, ImageDraw, ImageOps
+    try:
+        W, H, M = 480, 800, 20
+        CW = W - 2 * M
+        black, gray = (18, 18, 18), (95, 95, 95)
+        img = Image.new("RGB", (W, H), "white")
+        d = ImageDraw.Draw(img)
+        y = 20
+        mast = _fit_font(d, PAPER_TITLE, MAST_FONT, CW, 66, 26)
+        tw = d.textlength(PAPER_TITLE, font=mast)
+        d.text(((W - tw) / 2, y), PAPER_TITLE, font=mast, fill=black)
+        y += mast.getbbox("Tg")[3] + 10
+        d.line([(M, y), (W - M, y)], fill=black, width=2)
+        d.line([(M, y + 4), (W - M, y + 4)], fill=black, width=1)
+        y += 12
+        tag = _font(SERIF_R, 12)
+        d.text(((W - d.textlength(PAPER_TAGLINE, font=tag)) / 2, y), PAPER_TAGLINE,
+               font=tag, fill=gray)
+        y += 22
+        d.line([(M, y), (W - M, y)], fill=black, width=1)
+        y += 6
+        small = _font(SERIF_R, 10)
+        _override = os.environ.get("KOBO_DATELINE_DATE")
+        _d = datetime.strptime(_override, "%Y-%m-%d") if _override else datetime.now()
+        try:
+            date = _d.strftime("%A, %B %-d, %Y").upper()
+        except ValueError:
+            date = _d.strftime("%A, %B %d, %Y").upper()
+        edition = _next_edition()
+        d.text((M, y), f"VOL. I  \u00b7  No. {edition}", font=small, fill=black)
+        d.text((W - M - d.textlength("READ LATER", font=small), y), "READ LATER",
+               font=small, fill=black)
+        d.text(((W - d.textlength(date, font=small)) / 2, y), date, font=small, fill=black)
+        y += 16
+        d.line([(M, y), (W - M, y)], fill=black, width=1)
+        y += 12
+        lead, lead_photo_ok = _select_lead_article(articles)
+        lead_img = _download_image(lead.get("image")) if (lead and lead_photo_ok) else None
+        if lead_img:
+            bw, bh = CW, int(CW * 0.56)
+            lead_img = ImageOps.fit(lead_img, (bw, bh), Image.LANCZOS)
+            img.paste(lead_img, (M, y))
+            y += bh + 6
+            cap = _font(SERIF_R, 9)
+            for line in _wrap(d, lead["title"], cap, CW)[:1]:
+                d.text((M, y), line, font=cap, fill=gray)
+            y += 16
+        hl = _font(SERIF_B, 17)
+        sub = _font(SERIF_R, 10)
+        for a in articles:
+            if y > H - 38:
+                break
+            d.line([(M, y), (W - M, y)], fill=black, width=1)
+            y += 6
+            for line in _wrap(d, a["title"], hl, CW)[:2]:
+                d.text((M, y), line, font=hl, fill=black)
+                y += hl.getbbox("Tg")[3] + 2
+            mins = reading_minutes(_text_words(a["html"]))
+            d.text((M, y), f"{a['domain']}  \u00b7  {mins} min", font=sub, fill=gray)
+            y += 17
+        img.save(str(COVER_OUT), "JPEG", quality=86)
+        log(f"cover generated ({W}x{H}, edition {edition}, {len(articles)} headlines, "
+            f"image={'yes' if lead_img else 'no'})")
+        return COVER_OUT
+    except Exception as e:
+        log(f"cover generation failed: {type(e).__name__}: {str(e)[:80]}")
+        return None
+
+
+def generate_cover(articles: list[dict]) -> "Path | None":
+    """Render the EPUB cover for the configured reader profile."""
+    return _generate_cover_xteink(articles) if IS_XTEINK else _generate_cover_kobo(articles)
+
+
+def write_opds_feed(articles: list[dict]) -> "Path | None":
+    """Write a static OPDS 1.2 catalog (opds.xml) next to read-later.epub.
+
+    CrossPoint's OPDS browser can load this file from any plain HTTP server:
+    the catalog lists one book whose acquisition link points at read-later.epub.
+    Calibre-Web's own /opds catalog is an alternative and does not need this file.
+    """
+    from xml.etree import ElementTree as ET
+    try:
+        ns = "http://www.w3.org/2005/Atom"
+        ET.register_namespace("", ns)
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            edition = int(EDITION_FILE.read_text().strip())
+        except Exception:
+            edition = 1
+
+        def q(tag):
+            return f"{{{ns}}}{tag}"
+
+        def sub(parent, tag, text=None, **attrs):
+            el = ET.SubElement(parent, q(tag), attrs)
+            if text is not None:
+                el.text = text
+            return el
+
+        feed = ET.Element(q("feed"))
+        sub(feed, "id", "urn:kobo-morning-paper:feed")
+        sub(feed, "title", PAPER_TITLE)
+        sub(feed, "updated", now)
+        author = sub(feed, "author")
+        sub(author, "name", PAPER_TITLE)
+        sub(feed, "link", rel="self", href="opds.xml",
+            type="application/atom+xml;profile=opds-catalog;kind=acquisition")
+        entry = sub(feed, "entry")
+        sub(entry, "id", "urn:kobo-morning-paper:read-later")
+        sub(entry, "title", BOOK_TITLE)
+        if BOOK_AUTHOR:
+            eauthor = sub(entry, "author")
+            sub(eauthor, "name", BOOK_AUTHOR)
+        sub(entry, "updated", now)
+        stamp = now_dt.strftime("%Y-%m-%d %H:%M UTC")
+        sub(entry, "summary",
+            f"{PAPER_TITLE} - edition {edition} ({len(articles)} articles, refreshed {stamp})")
+        sub(entry, "link", rel="http://opds-spec.org/acquisition/open-access",
+            href="read-later.epub", type="application/epub+zip")
+        if COVER_OUT.exists():
+            sub(entry, "link", rel="http://opds-spec.org/image",
+                href="cover.jpg", type="image/jpeg")
+        OPDS_OUT.write_bytes(ET.tostring(feed, encoding="utf-8", xml_declaration=True))
+        log(f"OPDS catalog written -> {OPDS_OUT}")
+        return OPDS_OUT
+    except Exception as e:
+        log(f"OPDS catalog write failed: {type(e).__name__}: {str(e)[:80]}")
         return None
 
 
@@ -665,6 +837,96 @@ def build_front_page(book, articles: list[dict]):
     return fp
 
 
+def build_front_page_xteink(book, articles: list[dict]):
+    """Build a semantic HTML front page for CrossPoint on the Xteink X4 Classic.
+
+    The X4 Classic is button-only, and CrossPoint follows internal links from
+    Reader Menu -> Links and Footnotes (image-only links are not followable). So each
+    headline is real linked text, and the lead photo is an ordinary unlinked image.
+    """
+    from io import BytesIO
+    from PIL import Image, ImageOps
+    import html as _hh
+
+    M = 16
+    CW = 480 - 2 * M
+    _override = os.environ.get("KOBO_DATELINE_DATE")
+    _dt = datetime.strptime(_override, "%Y-%m-%d") if _override else datetime.now()
+    try:
+        dateline = _dt.strftime("%A, %B %-d, %Y").upper()
+    except ValueError:
+        dateline = _dt.strftime("%A, %B %d, %Y").upper()
+    try:
+        edition = int(EDITION_FILE.read_text().strip())
+    except Exception:
+        edition = 1
+
+    page_of, running = {}, 0
+    for i, a in enumerate(articles):
+        page_of[i] = 2 + running // 160
+        running += _text_words(a["html"])
+    idx = {id(a): i for i, a in enumerate(articles)}
+    lead, lead_photo_ok = _select_lead_article(articles)
+
+    parts = [
+        f'<h1 style="text-align:center">{_hh.escape(PAPER_TITLE)}</h1>',
+        f'<p style="text-align:center"><i>{_hh.escape(PAPER_TAGLINE)}</i></p>',
+        "<hr/>",
+        f'<p style="text-align:center">VOL. I &middot; No. {edition}'
+        f'<br/>{_hh.escape(dateline)}</p>',
+        "<hr/>",
+    ]
+
+    def meta(a):
+        return " &middot; ".join(x for x in [
+            _hh.escape(a.get("domain", "")),
+            _hh.escape(_fmt_date(a)),
+            f"{reading_minutes(_text_words(a.get('html', '')))} min",
+        ] if x)
+
+    def add_story(a, lead_story=False):
+        i = idx[id(a)]
+        title = _hh.escape(a["title"])
+        tag = "h2" if lead_story else "h3"
+        chunk = [f'<{tag}><a href="art_{i}.xhtml">{title}</a></{tag}>',
+                 f'<p style="color:#555">{meta(a)} &middot; page {page_of[i]}</p>']
+        if lead_story:
+            im = _download_image(a.get("image")) if lead_photo_ok else None
+            if im:
+                try:
+                    im = ImageOps.fit(im.convert("L"), (CW, int(CW * 0.60)), Image.LANCZOS)
+                    buf = BytesIO()
+                    im.save(buf, "JPEG", quality=82)
+                    book.add_item(epub.EpubItem(uid="xteink_lead_img",
+                                                file_name="images/front_lead.jpg",
+                                                media_type="image/jpeg",
+                                                content=buf.getvalue()))
+                    chunk.append('<p><img src="images/front_lead.jpg" style="width:100%"/></p>')
+                except Exception as e:
+                    log(f"front-page lead image skipped: {type(e).__name__}: {str(e)[:80]}")
+            summary = _fp_summary(a.get("html", ""), 2, 240)
+        else:
+            summary = _fp_summary(a.get("html", ""), 1, 150)
+        if summary:
+            chunk.append(f"<p>{_hh.escape(summary)}</p>")
+        chunk.append("<hr/>")
+        parts.extend(chunk)
+
+    if lead:
+        add_story(lead, lead_story=True)
+    for a in articles:
+        if a is not lead:
+            add_story(a)
+
+    parts.append(f'<p style="text-align:center"><i>{_hh.escape(PAPER_TITLE)} '
+                 f'&middot; refreshed daily</i></p>')
+    fp = epub.EpubHtml(title=PAPER_TITLE, file_name="frontpage.xhtml", lang="en")
+    fp.content = ("<html><head><style>body{margin:0}</style></head><body>"
+                  + "".join(parts) + "</body></html>")
+    book.add_item(fp)
+    return fp
+
+
 def build_epub(articles: list[dict]) -> None:
     book = epub.EpubBook()
     book.set_identifier(f"read-later-{int(time.time())}")  # fresh id each build nudges Kobo Sync
@@ -687,50 +949,68 @@ def build_epub(articles: list[dict]) -> None:
                                       a["url"], a["domain"])
         disp_title = f"{a['title']} ({full_min} min)"
         ch = epub.EpubHtml(title=disp_title, file_name=f"art_{i}.xhtml", lang="en")
-        head = (f"<h1>{a['title']}</h1>"
-                f"<p style='color:#666'>{a['domain']} &middot; {a.get('published','')}"
-                f" &middot; {full_min} min &middot; <a href='{a['url']}'>source</a></p><hr/>")
-        # "More in this edition" footer: real cross-navigation between articles AND it
-        # pads every chapter past ~5000 characters. The Kobo shows a footnote-style
-        # POPUP (instead of navigating) for in-book links whose target is under 5000
-        # chars; a full-length footer guarantees the front-page tap opens the article.
         import html as _hh
-        others = "".join(
-            f"<p style='margin:.4em 0'><a href='art_{j}.xhtml'>{_hh.escape(o['title'])}</a>"
-            f"<br/><span style='color:#666'>{_hh.escape(o['domain'])} &middot; "
-            f"{reading_minutes(_text_words(o['html']))} min</span><br/>"
-            f"{_hh.escape(_fp_summary(o['html'], 2, 240))}</p>"
-            for j, o in enumerate(articles) if j != i)
-        footer = (f"<hr/><h2>More in this edition</h2>{others}"
-                  f"<p style='color:#666'>{_hh.escape(PAPER_TITLE)} &middot; refreshed daily.</p>")
-        content = f"{head}{body_html}{footer}"
-        # HARD FLOOR: the Kobo pops up a footnote preview (instead of navigating) when a
-        # link target is under ~5000 chars. The footer usually clears it, but very short
-        # items (1-min blurbs, short tweets) can still fall under -- so pad to a floor with
-        # faint masthead lines until the chapter's visible text exceeds it.
-        import re as _re2
-        MIN_CHARS = 5200
-        cur = len(_re2.sub(r"<[^>]+>", "", content))
-        if cur < MIN_CHARS:
-            filler_line = ("<p style='color:#c8c8c8;font-size:0.8em;margin:.2em 0'>"
-                           f"{_hh.escape(PAPER_TITLE)} &middot; {_hh.escape(PAPER_TAGLINE)}</p>")
-            unit = len(_re2.sub(r"<[^>]+>", "", filler_line))
-            reps = (MIN_CHARS - cur) // unit + 1
-            content += "<hr/>" + filler_line * reps
+        head = (f"<h1>{_hh.escape(a['title'])}</h1>"
+                f"<p style='color:#666'>{_hh.escape(a['domain'])} &middot; {_hh.escape(a.get('published',''))}"
+                f" &middot; {full_min} min &middot; <a href='{_hh.escape(a['url'], quote=True)}'>source</a></p><hr/>")
+        if IS_XTEINK:
+            # Compact cross-navigation for CrossPoint: headline links only, no Kobo
+            # 5000-character footnote-popup padding.
+            others = "".join(
+                f"<p style='margin:.4em 0'><a href='art_{j}.xhtml'>{_hh.escape(o['title'])}</a>"
+                f"<br/><span style='color:#666'>{_hh.escape(o['domain'])} &middot; "
+                f"{reading_minutes(_text_words(o['html']))} min</span></p>"
+                for j, o in enumerate(articles) if j != i)
+            footer = (f"<hr/><h2>More in this edition</h2>{others}"
+                      f"<p style='color:#666'>{_hh.escape(PAPER_TITLE)} &middot; refreshed daily.</p>")
+            content = f"{head}{body_html}{footer}"
+        else:
+            # "More in this edition" footer: real cross-navigation between articles AND it
+            # pads every chapter past ~5000 characters. The Kobo shows a footnote-style
+            # POPUP (instead of navigating) for in-book links whose target is under 5000
+            # chars; a full-length footer guarantees the front-page tap opens the article.
+            others = "".join(
+                f"<p style='margin:.4em 0'><a href='art_{j}.xhtml'>{_hh.escape(o['title'])}</a>"
+                f"<br/><span style='color:#666'>{_hh.escape(o['domain'])} &middot; "
+                f"{reading_minutes(_text_words(o['html']))} min</span><br/>"
+                f"{_hh.escape(_fp_summary(o['html'], 2, 240))}</p>"
+                for j, o in enumerate(articles) if j != i)
+            footer = (f"<hr/><h2>More in this edition</h2>{others}"
+                      f"<p style='color:#666'>{_hh.escape(PAPER_TITLE)} &middot; refreshed daily.</p>")
+            content = f"{head}{body_html}{footer}"
+            # HARD FLOOR: the Kobo pops up a footnote preview (instead of navigating) when a
+            # link target is under ~5000 chars. The footer usually clears it, but very short
+            # items (1-min blurbs, short tweets) can still fall under -- so pad to a floor with
+            # faint masthead lines until the chapter's visible text exceeds it.
+            import re as _re2
+            MIN_CHARS = 5200
+            cur = len(_re2.sub(r"<[^>]+>", "", content))
+            if cur < MIN_CHARS:
+                filler_line = ("<p style='color:#c8c8c8;font-size:0.8em;margin:.2em 0'>"
+                               f"{_hh.escape(PAPER_TITLE)} &middot; {_hh.escape(PAPER_TAGLINE)}</p>")
+                unit = len(_re2.sub(r"<[^>]+>", "", filler_line))
+                reps = (MIN_CHARS - cur) // unit + 1
+                content += "<hr/>" + filler_line * reps
         ch.content = f"<html><body>{content}</body></html>"
         book.add_item(ch)
         chapters.append(ch)
 
-    front = build_front_page(book, articles)
-
-    book.toc = tuple(chapters)
+    if IS_XTEINK:
+        front = build_front_page_xteink(book, articles)
+        book.toc = (front,) + tuple(chapters)
+    else:
+        front = build_front_page(book, articles)
+        book.toc = tuple(chapters)
     book.add_item(epub.EpubNcx())
     book.add_item(epub.EpubNav())
     # Front page is the landing page: opening the book shows the newspaper with
-    # tappable headlines, not a plain list. nav stays for the reader's TOC menu.
+    # navigable headlines, not a plain list. nav stays for the reader's TOC menu.
     book.spine = [front] + chapters
     epub.write_epub(str(EPUB_OUT), book)
-    log(f"built EPUB with {len(chapters)} article(s) + interactive front page -> {EPUB_OUT}")
+    log(f"built EPUB with {len(chapters)} article(s) + front page -> {EPUB_OUT} "
+        f"[{READER_PROFILE}]")
+    if IS_XTEINK:
+        write_opds_feed(articles)
 
 
 def calibredb(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
@@ -756,15 +1036,17 @@ def update_calibre_book() -> int:
         r = calibredb(["add_format", str(book_id), staged, "--with-library", "/books"])
         if r.returncode == 0:
             log(f"replaced EPUB on Calibre book {book_id}")
-            # Refresh the KEPUB too, or the Kobo keeps getting a plain EPUB / a stale kepub.
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from kepub_ensure import ensure_kepub
-            log("refreshed KEPUB" if ensure_kepub(book_id, replace=True, backup=False)
-                else "KEPUB refresh failed (kepub-sweep will retry)")
-            # The Kobo fetches its cover thumbnail from calibre-web's cover endpoint,
-            # which serves the LIBRARY cover file, not the EPUB's embedded image. The
-            # EPUB replace alone leaves that file stale, so the device keeps showing the
-            # old cover. Push the freshly generated cover into the library too.
+            if not IS_XTEINK:
+                # Refresh the KEPUB too, or the Kobo keeps getting a plain EPUB / a stale
+                # kepub. CrossPoint reads plain EPUB; skip kepubify for Xteink.
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from kepub_ensure import ensure_kepub
+                log("refreshed KEPUB" if ensure_kepub(book_id, replace=True, backup=False)
+                    else "KEPUB refresh failed (kepub-sweep will retry)")
+            # Calibre-Web fetches its cover thumbnail from the cover endpoint, which
+            # serves the LIBRARY cover file, not the EPUB's embedded image. The EPUB
+            # replace alone leaves that file stale, so the device keeps showing the old
+            # cover. Push the freshly generated cover into the library too.
             if COVER_OUT.exists():
                 rc = calibredb(["set_metadata", str(book_id),
                                 "--field", f"cover:/staged/{COVER_OUT.name}",
@@ -849,7 +1131,7 @@ def restart_calibre_web() -> None:
 
 
 def main(argv=None) -> int:
-    global BASE, QUEUE, ARTICLES, EPUB_OUT, BOOK_ID_FILE, LOG, FONTS, MAST_FONT, SERIF_B, SERIF_R
+    global BASE, QUEUE, ARTICLES, EPUB_OUT, OPDS_OUT, BOOK_ID_FILE, LOG, FONTS, MAST_FONT, SERIF_B, SERIF_R
     global COVER_OUT, EDITION_FILE
     argv = sys.argv[1:] if argv is None else argv
     dry = None
@@ -860,7 +1142,8 @@ def main(argv=None) -> int:
         dry = Path(argv[argv.index("--dry-build") + 1])
         BASE = dry
         QUEUE, ARTICLES = BASE / "queue.txt", BASE / "articles"
-        EPUB_OUT, BOOK_ID_FILE, LOG = BASE / "read-later.epub", BASE / "book_id.txt", BASE / "build.log"
+        EPUB_OUT, OPDS_OUT = BASE / "read-later.epub", BASE / "opds.xml"
+        BOOK_ID_FILE, LOG = BASE / "book_id.txt", BASE / "build.log"
         FONTS = BASE / "fonts"
         MAST_FONT = str(FONTS / CFG["masthead_font"])
         SERIF_B = str(FONTS / CFG["serif_bold_font"])
@@ -884,10 +1167,14 @@ def main(argv=None) -> int:
         return 0
     if not CFG["calibre_enabled"]:
         log(f"calibre_enabled is false: built {EPUB_OUT}, not touching Calibre")
+        QUEUE.write_text("")
         return 0
     book_id = update_calibre_book()
-    ensure_on_kobo_shelf(book_id)
-    restart_calibre_web()
+    if IS_XTEINK:
+        log("Calibre book updated for OPDS; fetch it via Calibre-Web /opds or the static opds.xml")
+    else:
+        ensure_on_kobo_shelf(book_id)
+        restart_calibre_web()
     # clear the queue: everything queued was either stored or logged as failed
     QUEUE.write_text("")
     log(f"DONE: +{added} new, {len(failed)} failed, {len(articles)} total in digest, Calibre book {book_id}")
